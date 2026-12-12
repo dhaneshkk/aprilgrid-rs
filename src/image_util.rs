@@ -2,38 +2,130 @@ use faer::linalg::solvers::SolveLstsqCore;
 use image::{GenericImage, GenericImageView};
 pub type GrayImagef32 = image::ImageBuffer<image::Luma<f32>, Vec<f32>>;
 
-pub fn tag_homography(corners: &[(f32, f32)], side_bits: u8, margin: f32) -> faer::Mat<f32> {
-    let source = [
-        (-margin, -margin),
-        (-margin, side_bits as f32 - 1.0 + margin),
-        (
-            side_bits as f32 - 1.0 + margin,
-            side_bits as f32 - 1.0 + margin,
-        ),
-        (side_bits as f32 - 1.0 + margin, -margin),
-    ];
-    let mut mat_a = faer::Mat::<f32>::zeros(8, 9);
-    for p in 0..4 {
-        unsafe {
-            *mat_a.get_mut_unchecked(p * 2, 0) = source[p].0;
-            *mat_a.get_mut_unchecked(p * 2, 1) = source[p].1;
-            *mat_a.get_mut_unchecked(p * 2, 2) = 1.0;
-            *mat_a.get_mut_unchecked(p * 2, 6) = -corners[p].0 * source[p].0;
-            *mat_a.get_mut_unchecked(p * 2, 7) = -corners[p].0 * source[p].1;
-            *mat_a.get_mut_unchecked(p * 2, 8) = -corners[p].0;
-            *mat_a.get_mut_unchecked(p * 2 + 1, 3) = source[p].0;
-            *mat_a.get_mut_unchecked(p * 2 + 1, 4) = source[p].1;
-            *mat_a.get_mut_unchecked(p * 2 + 1, 5) = 1.0;
-            *mat_a.get_mut_unchecked(p * 2 + 1, 6) = -corners[p].1 * source[p].0;
-            *mat_a.get_mut_unchecked(p * 2 + 1, 7) = -corners[p].1 * source[p].1;
-            *mat_a.get_mut_unchecked(p * 2 + 1, 8) = -corners[p].1;
+/// Tag-space coordinates of the four quad corners, in the same order the
+/// detector supplies image corners. Bit centres sit on integer coordinates
+/// `0..side_bits`, so the tag outline is at `-margin` / `side_bits - 1 + margin`.
+fn tag_source_corners(side_bits: u8, margin: f64) -> [(f64, f64); 4] {
+    let hi = side_bits as f64 - 1.0 + margin;
+    [(-margin, -margin), (-margin, hi), (hi, hi), (hi, -margin)]
+}
+
+/// Solve an 8x8 linear system in place with partial pivoting.
+/// Returns `None` if the system is (numerically) singular.
+#[allow(clippy::needless_range_loop)]
+fn solve8(mut a: [[f64; 8]; 8], mut b: [f64; 8]) -> Option<[f64; 8]> {
+    for col in 0..8 {
+        let piv = (col..8).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+        if a[piv][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        for row in col + 1..8 {
+            let f = a[row][col] / a[col][col];
+            for k in col..8 {
+                a[row][k] -= f * a[col][k];
+            }
+            b[row] -= f * b[col];
         }
     }
-    // let svd = (mat_a.transpose()*mat_a.clone()).svd();
-    let svd = mat_a.clone().svd().expect("tag svd failed");
-    // println!("faer v {:?}", svd.v());
-    let h = svd.V().col(8);
-    faer::mat![[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], h[8]],]
+    let mut x = [0.0f64; 8];
+    for row in (0..8).rev() {
+        let mut s = b[row];
+        for k in row + 1..8 {
+            s -= a[row][k] * x[k];
+        }
+        x[row] = s / a[row][row];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
+}
+
+/// Exact homography mapping `src[i]` to `dst[i]` (row-major, `h[8] == 1`).
+///
+/// `dst` is normalised (centroid to the origin, mean distance sqrt(2)) before
+/// solving, so pixel-scale coordinates stay well conditioned. Returns `None`
+/// for degenerate quads (three collinear points and similar cases).
+pub fn homography_4pt(src: &[(f64, f64); 4], dst: &[(f64, f64); 4]) -> Option<[f64; 9]> {
+    let (cx, cy) = dst
+        .iter()
+        .fold((0.0, 0.0), |(ax, ay), p| (ax + p.0 / 4.0, ay + p.1 / 4.0));
+    let mean_d = dst
+        .iter()
+        .map(|p| ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt())
+        .sum::<f64>()
+        / 4.0;
+    if mean_d.is_nan() || mean_d <= 1e-9 {
+        return None;
+    }
+    let s = std::f64::consts::SQRT_2 / mean_d;
+
+    // A visible square always projects to a strictly convex quad. Rejecting
+    // anything else catches collinear / self-intersecting inputs, for which the
+    // 8x8 system can still be solvable but yields a singular H.
+    let norm: [(f64, f64); 4] = std::array::from_fn(|i| ((dst[i].0 - cx) * s, (dst[i].1 - cy) * s));
+    let crosses: [f64; 4] = std::array::from_fn(|i| {
+        let (p0, p1, p2) = (norm[i], norm[(i + 1) % 4], norm[(i + 2) % 4]);
+        (p1.0 - p0.0) * (p2.1 - p1.1) - (p1.1 - p0.1) * (p2.0 - p1.0)
+    });
+    let convex = crosses.iter().all(|&c| c > 1e-9) || crosses.iter().all(|&c| c < -1e-9);
+    if !convex {
+        return None;
+    }
+
+    let mut a = [[0.0f64; 8]; 8];
+    let mut b = [0.0f64; 8];
+    for i in 0..4 {
+        let (x, y) = src[i];
+        let (u, v) = norm[i];
+        a[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y];
+        b[2 * i] = u;
+        a[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y];
+        b[2 * i + 1] = v;
+    }
+    let n = solve8(a, b)?;
+    // Undo the normalisation: H = T^-1 * Hn, with T^-1 = [[1/s,0,cx],[0,1/s,cy],[0,0,1]].
+    let (g, h, k) = (n[6], n[7], 1.0);
+    Some([
+        n[0] / s + cx * g,
+        n[1] / s + cx * h,
+        n[2] / s + cx * k,
+        n[3] / s + cy * g,
+        n[4] / s + cy * h,
+        n[5] / s + cy * k,
+        g,
+        h,
+        k,
+    ])
+}
+
+/// Apply a row-major homography to a point. Returns `None` if the point maps
+/// to (or near) the line at infinity.
+pub fn apply_homography(h: &[f64; 9], x: f64, y: f64) -> Option<(f64, f64)> {
+    let w = h[6] * x + h[7] * y + h[8];
+    if w.abs() < 1e-12 {
+        return None;
+    }
+    Some((
+        (h[0] * x + h[1] * y + h[2]) / w,
+        (h[3] * x + h[4] * y + h[5]) / w,
+    ))
+}
+
+/// Homography from tag space (bit-grid coordinates) to the image quad.
+///
+/// Solved exactly from the 4 correspondences in f64. Falls back to the affine
+/// fit if the quad is degenerate.
+pub fn tag_homography(corners: &[(f32, f32)], side_bits: u8, margin: f32) -> faer::Mat<f32> {
+    let src = tag_source_corners(side_bits, margin as f64);
+    let dst: [(f64, f64); 4] = std::array::from_fn(|i| (corners[i].0 as f64, corners[i].1 as f64));
+    match homography_4pt(&src, &dst) {
+        Some(h) => faer::mat![
+            [h[0] as f32, h[1] as f32, h[2] as f32],
+            [h[3] as f32, h[4] as f32, h[5] as f32],
+            [h[6] as f32, h[7] as f32, h[8] as f32],
+        ],
+        None => tag_affine(corners, side_bits, margin),
+    }
 }
 
 pub fn tag_affine(corners: &[(f32, f32)], side_bits: u8, margin: f32) -> faer::Mat<f32> {
@@ -254,6 +346,33 @@ mod tests {
         assert!(h.nrows() == 3);
         assert!(h.ncols() == 3);
         // We don't easily check values without applying it, but it shouldn't panic.
+    }
+
+    #[test]
+    fn test_homography_4pt_reprojects_corners() {
+        // Strong perspective quad at pixel scale.
+        let src = tag_source_corners(10, 0.5);
+        let dst = [
+            (1012.3, 401.7),
+            (1003.9, 655.2),
+            (1391.4, 702.8),
+            (1350.0, 380.1),
+        ];
+        let h = homography_4pt(&src, &dst).expect("non-degenerate quad");
+        for (s, d) in src.iter().zip(dst.iter()) {
+            let (u, v) = apply_homography(&h, s.0, s.1).unwrap();
+            assert!(
+                (u - d.0).abs() < 1e-6 && (v - d.1).abs() < 1e-6,
+                "{u},{v} vs {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_homography_4pt_degenerate() {
+        let src = tag_source_corners(10, 0.5);
+        let collinear = [(0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (3.0, 3.0)];
+        assert!(homography_4pt(&src, &collinear).is_none());
     }
 
     #[test]

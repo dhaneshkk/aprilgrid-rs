@@ -47,28 +47,35 @@ pub fn decode_positions(
     edge_bits: u8,
     margin: f32,
 ) -> Option<Vec<(f32, f32)>> {
-    if quad_pts.iter().any(|(x, y)| {
-        let x = x.round() as u32;
-        let y = y.round() as u32;
-        x >= img_w || y >= img_h
-    }) {
+    if quad_pts.len() != 4 || quad_pts.iter().any(|&(x, y)| !in_image(x, y, img_w, img_h)) {
         return None;
     }
     let side_bits = border_bits * 2 + edge_bits;
-    let affine_mat = image_util::tag_affine(quad_pts, side_bits, margin);
-    Some(
-        (border_bits..border_bits + edge_bits)
-            .flat_map(|x| {
-                (border_bits..border_bits + edge_bits)
-                    .map(|y| {
-                        let tp = faer::mat![[x as f32], [y as f32], [1.0]];
-                        let tt = affine_mat.clone() * tp;
-                        (tt[(0, 0)], tt[(1, 0)])
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect(),
-    )
+    // Full perspective mapping: an affine fit of 4 projected corners drifts
+    // badly for tilted or large tags.
+    let src = {
+        let hi = side_bits as f64 - 1.0 + margin as f64;
+        let lo = -(margin as f64);
+        [(lo, lo), (lo, hi), (hi, hi), (hi, lo)]
+    };
+    let dst: [(f64, f64); 4] =
+        std::array::from_fn(|i| (quad_pts[i].0 as f64, quad_pts[i].1 as f64));
+    let h = image_util::homography_4pt(&src, &dst)?;
+    let mut out = Vec::with_capacity(edge_bits as usize * edge_bits as usize);
+    for x in border_bits..border_bits + edge_bits {
+        for y in border_bits..border_bits + edge_bits {
+            let (u, v) = image_util::apply_homography(&h, x as f64, y as f64)?;
+            out.push((u as f32, v as f32));
+        }
+    }
+    Some(out)
+}
+
+/// True if `(x, y)` rounds to a pixel inside a `w x h` image. Rejects
+/// negative and NaN coordinates, which `as u32` would silently clamp to 0.
+fn in_image(x: f32, y: f32, w: u32, h: u32) -> bool {
+    let (xr, yr) = (x.round(), y.round());
+    xr >= 0.0 && yr >= 0.0 && xr < w as f32 && yr < h as f32
 }
 
 pub fn bit_code(
@@ -79,16 +86,15 @@ pub fn bit_code(
 ) -> Option<u64> {
     let brightness_vec: Vec<u8> = decode_pts
         .iter()
-        .filter_map(|(x, y)| {
-            let (x, y) = (x.round() as u32, y.round() as u32);
-            if x >= img.width() || y >= img.height() {
-                None
+        .filter_map(|&(x, y)| {
+            if in_image(x, y, img.width(), img.height()) {
+                Some(img.get_pixel(x.round() as u32, y.round() as u32).0[0])
             } else {
-                Some(img.get_pixel(x, y).0[0])
+                None
             }
         })
         .collect();
-    if brightness_vec.len() != decode_pts.len() {
+    if brightness_vec.is_empty() || brightness_vec.len() != decode_pts.len() {
         return None;
     }
     let (min_b, max_b) = brightness_vec
@@ -406,6 +412,11 @@ impl TagDetector {
     }
 
     pub fn refined_saddle_points(&self, img: &DynamicImage) -> Vec<Saddle> {
+        // The 3x3 Hessian and the 5x5 refinement patch need some room;
+        // smaller inputs would underflow `height - 1` below.
+        if img.width() < 3 || img.height() < 3 {
+            return Vec::new();
+        }
         let luma_f32 = img.to_luma32f();
         let blur: GrayImagef32 = image_util::gaussian_blur_f32(&luma_f32, 1.5);
         let hessian_response_mat = image_util::hessian_response(&blur);
@@ -415,6 +426,12 @@ impl TagDetector {
             .as_raw()
             .iter()
             .fold(f32::MAX, |acc, &e| acc.min(e));
+        // Saddles have a negative Hessian determinant. With no negative
+        // response there are none, and a positive threshold would flood-fill
+        // most of the image into one cluster.
+        if min_response.is_nan() || min_response >= 0.0 {
+            return Vec::new();
+        }
         let min_response_threshold = min_response * 0.05;
 
         let saddle_clusters = init_saddle_clusters(hessian_response_mat, min_response_threshold);
@@ -507,34 +524,31 @@ impl TagDetector {
         let img_grey = img.to_luma8();
         let mut refined = self.refined_saddle_points(img);
 
+        let spacing = self.detector_params.tag_spacing_ratio;
         for _ in 0..self.detector_params.max_num_of_boards {
-            let best_board_indexes_option = try_find_best_board(&refined);
-            if let Some(best_board_indexes) = best_board_indexes_option {
-                let mut indexs_to_remove = HashSet::new();
-                for quad_indexes in best_board_indexes {
-                    let quad_points: Vec<(f32, f32)> =
-                        quad_indexes.iter().map(|i| refined[*i].p).collect();
-                    if let Some((tag_id, refined_arr)) =
-                        self.try_decode_quad(&img_grey, &quad_points)
-                    {
-                        detected_tags.insert(tag_id as u32, refined_arr);
-                        for qi in quad_indexes {
-                            indexs_to_remove.insert(qi);
-                        }
-                    }
+            let Some(best_board_indexes) = try_find_best_board_with_spacing(&refined, spacing)
+            else {
+                break;
+            };
+            let mut indexs_to_remove = HashSet::new();
+            for quad_indexes in best_board_indexes {
+                let quad_points: Vec<(f32, f32)> =
+                    quad_indexes.iter().map(|i| refined[*i].p).collect();
+                if let Some((tag_id, refined_arr)) = self.try_decode_quad(&img_grey, &quad_points) {
+                    detected_tags.insert(tag_id as u32, refined_arr);
+                    indexs_to_remove.extend(quad_indexes);
                 }
-                refined = refined
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| {
-                        if indexs_to_remove.contains(&i) {
-                            None
-                        } else {
-                            Some(*s)
-                        }
-                    })
-                    .collect();
             }
+            // Nothing decoded: the next pass would find the same board again.
+            if indexs_to_remove.is_empty() {
+                break;
+            }
+            refined = refined
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !indexs_to_remove.contains(i))
+                .map(|(_, s)| *s)
+                .collect();
         }
         detected_tags
     }
@@ -585,7 +599,17 @@ pub fn init_quads(
     out
 }
 
+/// Find the largest board using the default Kalibr tag spacing ratio (0.3).
 pub fn try_find_best_board(refined: &[Saddle]) -> Option<Vec<[usize; 4]>> {
+    try_find_best_board_with_spacing(refined, 0.3)
+}
+
+/// Find the largest board, predicting neighbouring tags with `spacing_ratio`
+/// (gap between tags / tag size, as in Kalibr's `tagSpacing`).
+pub fn try_find_best_board_with_spacing(
+    refined: &[Saddle],
+    spacing_ratio: f32,
+) -> Option<Vec<[usize; 4]>> {
     if refined.is_empty() {
         return None;
     }
@@ -618,7 +642,7 @@ pub fn try_find_best_board(refined: &[Saddle]) -> Option<Vec<[usize; 4]>> {
         let s0_idx = s0_idxs.pop().unwrap();
         let quads = init_quads(refined, s0_idx, &tree);
         for q in quads {
-            let board = crate::board::Board::new(refined, &active_mask, &q, 0.3, &tree);
+            let board = crate::board::Board::new(refined, &active_mask, &q, spacing_ratio, &tree);
             if board.score > best_score {
                 best_score = board.score;
                 best_board_option = Some(board);

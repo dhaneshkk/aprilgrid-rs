@@ -59,19 +59,14 @@ impl<'a, 'b> Board<'a, 'b> {
                     let b1 = BoardIdx::new(bid.x - 1, bid.y);
                     let b2 = BoardIdx::new(bid.x, bid.y + 1);
                     let b3 = BoardIdx::new(bid.x, bid.y - 1);
-                    if self.found_board_idxs.contains_key(&b0)
-                        && self.found_board_idxs.contains_key(&b1)
-                    {
-                        if self.found_board_idxs.get(&b0).unwrap().is_some()
-                            && self.found_board_idxs.get(&b1).unwrap().is_some()
-                        {
-                            return Some((b0, b1));
-                        }
-                    } else if self.found_board_idxs.contains_key(&b2)
-                        && self.found_board_idxs.contains_key(&b3)
-                        && self.found_board_idxs.get(&b2).unwrap().is_some()
-                        && self.found_board_idxs.get(&b3).unwrap().is_some()
-                    {
+                    let found =
+                        |b: &BoardIdx| matches!(self.found_board_idxs.get(b), Some(Some(_)));
+                    // Prefer the horizontal pair, but fall back to the
+                    // vertical pair whenever the horizontal one is incomplete
+                    // (previously a present-but-empty neighbour blocked it).
+                    if found(&b0) && found(&b1) {
+                        return Some((b0, b1));
+                    } else if found(&b2) && found(&b3) {
                         return Some((b2, b3));
                     }
                 }
